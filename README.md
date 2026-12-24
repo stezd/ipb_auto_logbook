@@ -52,7 +52,7 @@
 - **Isolated & Secure UI.** The Chrome Extension uses a *Shadow DOM* so that the floating automation panel doesn't interfere with the layout of the IPB student portal, and all credentials are kept secure locally inside your browser.
 - **Robust CSV Parsing.** Powered by the *PapaParse* library in the extension for flexible parsing that tolerates trailing spaces, empty lines, and special characters.
 - **Persistent Memory.** Uses *IndexedDB* in the browser extension to safely store proof files across redirects and page loads.
-- **Headless & Slow Mo Options.** Fine-tune execution speed and choose to show or hide the browser window when using the Python version.
+- **Headless & Save Delay Options.** Set the pause between saves and choose to show or hide the browser window when using the Python version.
 
 ---
 
@@ -181,7 +181,7 @@ If you don't want to install Python or Playwright on your computer, you can run 
 5. Open the IPB Student Portal in Chrome and navigate to the **Aktivitas Kampus Merdeka** page: `https://studentportal.ipb.ac.id/Kegiatan/AktivitasKampusMerdeka`.
 6. Click the floating document icon (📄) in the **top-right corner** of the page to open the control panel. (Refresh/reload the tab if the icon does not appear).
 7. Set the Dosen, Row Number, and Semester parameters, upload your logbook CSV file, and choose your proof files.
-8. Press **Mulai Pengisian**. The extension will automatically open the modal form, fill in fields, upload attachments, submit each entry, and loop through the queue in real-time.
+8. Press **Mulai Pengisian**. The extension will automatically open the modal form, fill in fields, upload attachments, submit each entry, and loop through the queue in real-time. It moves to the next entry only after the new row appears in the portal's log list. If a save can't be confirmed, it stops; check the portal, then press **Mulai Pengisian** again to continue.
 9. *(Optional)* To remove incorrect or duplicate entries already submitted on the portal, open the **Hapus Log** tab on the logbook list page. You can filter entries, select specific rows or detected duplicates, or delete all deletable rows in batch.
 
 ---
@@ -223,7 +223,7 @@ Use the following guidelines to enter configurations so the automator can find t
 | **Semester**           | Indicated in the `Tahun Semester` column of the main Activities table. Must be written exactly as is.                         | `"2026/2027 Semester Genap"`         |
 
 > [!IMPORTANT]
-> The automation system combines the `Row Number` and `Semester` values (format: `"<Row Number> <Semester>"`) to identify and click the correct activity row on the portal table.
+> Both `Row Number` and `Semester` are required. The automation only opens an activity when exactly one row matches both values in full: `Row Number` against the `No` cell and `Semester` against the `Tahun Semester` cell.
 
 ---
 

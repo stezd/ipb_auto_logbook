@@ -58,6 +58,13 @@ function fillByPlaceholder(text, value, selector) {
 
 const hasDateInput = () => Boolean(byPlaceholder('tanggal', 'input'));
 
+const SAVE_TIMEOUT_MS = 60000;
+const TABLE_TIMEOUT_MS = 10000;
+const SAVE_DELAY_MS = 1000;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const currentUrl = () => location.origin + location.pathname + location.search;
+const countPortalLogs = () => window.IPBLogbookDelete.scanPortalLogRows().length;
+
 // Check current page type based on URL
 function getPageType() {
   const url = window.location.href;
@@ -819,7 +826,7 @@ function injectUI() {
     </div>
 
     <div class="footer">
-      IPB Auto Logbook Companion v3.4.1
+      IPB Auto Logbook Companion v${chrome.runtime.getManifest().version}
     </div>
   `;
 
@@ -904,6 +911,7 @@ function injectUI() {
         chrome.storage.local.set({
           queue: parsed,
           currentIndex: 0,
+          saving: null,
           csvFileName: file.name
         }, () => {
           csvBtn.textContent = `📄 CSV: ${file.name}`;
@@ -956,7 +964,8 @@ function injectUI() {
         });
       } else {
         // Start Automation
-        chrome.storage.local.set({ automatorActive: true }, () => {
+        // Forget the open logbook so the row is matched again through Aktivitas
+        chrome.storage.local.set({ automatorActive: true, logbook: '' }, () => {
           setAutomatingUI(true);
           updateStatusText('Otomasi dimulai. Mengalihkan/mengisi formulir...');
           runAutomationStep();
@@ -1144,9 +1153,48 @@ function halt(text) {
   chrome.storage.local.set({ automatorActive: false }, () => setAutomatingUI(false));
 }
 
+// Keep the unconfirmed entry so the next start rechecks the portal before refilling it
+function haltUnsaved(saving, text) {
+  chrome.storage.local.set({ saving: { ...saving, failed: true } }, () => halt(text));
+}
+
+// After Simpan: wait until the portal is done, then reload the list, which decides if it was saved
+async function waitForSave(saving, simpanBtn) {
+  const deadline = Date.now() + SAVE_TIMEOUT_MS;
+  let closedAt = 0;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    const popup = window.IPBLogbookDelete.getVisibleSwal2Popup();
+    const info = popup && window.IPBLogbookDelete.inspectSwal2Popup(popup);
+    if (info && info.kind === 'error') {
+      haltUnsaved(saving, `❌ Portal menolak entri ${saving.idx + 1}: ${info.title} ${info.content}`);
+      return;
+    }
+    if (simpanBtn.getClientRects().length) closedAt = 0;
+    else closedAt = closedAt || Date.now();
+    // The form may close before the upload ends, so give the new row time to appear
+    if (countPortalLogs() > saving.countBefore || (closedAt && Date.now() - closedAt > 5000)) {
+      await sleep(SAVE_DELAY_MS);
+      location.href = saving.logbook;
+      return;
+    }
+  }
+  haltUnsaved(saving, `❌ Entri ${saving.idx + 1} tidak dikonfirmasi portal. Periksa formulir dan daftar log, lalu tekan Mulai untuk mencoba lagi.`);
+}
+
+// On a freshly loaded list: did the pending entry add a row?
+async function savedRowAppeared(saving) {
+  const deadline = Date.now() + TABLE_TIMEOUT_MS;
+  while (countPortalLogs() <= saving.countBefore) {
+    if (Date.now() > deadline) return false;
+    await sleep(250);
+  }
+  return true;
+}
+
 // core automation steps matching Python's Playwright code
 async function runAutomationStep() {
-  chrome.storage.local.get(['automatorActive', 'queue', 'currentIndex', 'dosen', 'rowNumber', 'semester'], async (res) => {
+  chrome.storage.local.get(['automatorActive', 'queue', 'currentIndex', 'dosen', 'rowNumber', 'semester', 'logbook', 'saving'], async (res) => {
     if (!res.automatorActive || !res.queue || res.currentIndex === undefined) return;
 
     const queue = res.queue;
@@ -1160,16 +1208,31 @@ async function runAutomationStep() {
       return;
     }
 
+    const rowNum = (res.rowNumber || '').trim();
+    const semName = (res.semester || '').trim();
+    if (!rowNum || !semName) {
+      halt('⚠️ Nomor Baris dan Semester wajib diisi.');
+      return;
+    }
+
     const pageType = getPageType();
     const row = queue[idx];
+
+    // Only fill a logbook that was opened from its matching Aktivitas row
+    if (pageType === 'log_list' && res.logbook === 'opening') {
+      res.logbook = currentUrl();
+      await chrome.storage.local.set({ logbook: res.logbook });
+    }
+    if ((pageType === 'log_list' && res.logbook !== currentUrl()) || (pageType === 'form' && !res.logbook)) {
+      updateStatusText('Membuka halaman Aktivitas untuk mencocokkan logbook...');
+      location.href = '/Kegiatan/AktivitasKampusMerdeka';
+      return;
+    }
 
     if (pageType === 'login') {
       halt('⚠️ Silakan lakukan login secara manual di halaman ini terlebih dahulu.');
       return;
     } else if (pageType === 'aktivitas') {
-      const rowNum = (res.rowNumber && res.rowNumber.trim()) || "1";
-      const semName = (res.semester && res.semester.trim()) || "2025/2026 Semester Genap";
-
       updateStatusText(`[${idx + 1}/${queue.length}] Mencari baris nomor ${rowNum} untuk semester ${semName}...`);
 
       const rows = Array.from(document.querySelectorAll('table tr'));
@@ -1180,22 +1243,23 @@ async function runAutomationStep() {
         return;
       }
 
-      const targetRow = dataRows.find(r => {
-        const cells = Array.from(r.querySelectorAll('td'));
-        if (cells.length < 3) return false;
-
-        const cellNo = cells[0].textContent.trim();
-        const text = r.textContent || '';
-        const cleanText = text.replace(/\s+/g, ' ').toLowerCase();
-        const cleanSem = semName.replace(/\s+/g, ' ').toLowerCase();
-
-        return cellNo === rowNum && cleanText.includes(cleanSem);
+      const clean = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
+      const matches = dataRows.filter(r => {
+        const cells = Array.from(r.querySelectorAll('td'), c => clean(c.textContent));
+        return cells.length >= 3 && cells[0] === clean(rowNum) && cells.includes(clean(semName));
       });
 
+      if (matches.length > 1) {
+        halt(`❌ Lebih dari satu baris cocok dengan No: "${rowNum}" & Semester: "${semName}".`);
+        return;
+      }
+
+      const targetRow = matches[0];
       if (targetRow) {
         const links = targetRow.querySelectorAll('a');
         if (links.length >= 3) {
           updateStatusText(`[${idx + 1}/${queue.length}] Membuka halaman daftar logbook...`);
+          await chrome.storage.local.set({ logbook: 'opening' });
           const href = links[2].getAttribute('href');
           if (href) {
             window.location.href = new URL(href, window.location.origin).href;
@@ -1216,6 +1280,23 @@ async function runAutomationStep() {
         halt(`❌ Baris No: "${rowNum}" & Semester: "${semName}" tidak ditemukan. Pilihan yang ada: ${availableRows}`);
       }
     } else if (pageType === 'log_list') {
+      const saving = res.saving;
+      if (saving && saving.idx === idx && saving.logbook === res.logbook) {
+        updateStatusText(`[${idx + 1}/${queue.length}] Memastikan entri tersimpan di portal...`);
+        if (await savedRowAppeared(saving)) {
+          await chrome.storage.local.set({ currentIndex: idx + 1, saving: null });
+          renderQueue(queue, idx + 1);
+          runAutomationStep();
+          return;
+        }
+        if (!saving.failed) {
+          haltUnsaved(saving, `❌ Entri ${idx + 1} tidak muncul di daftar log. Periksa portal, lalu tekan Mulai untuk mencoba lagi.`);
+          return;
+        }
+        // Restarted by the user after that warning: fill the entry again
+        await chrome.storage.local.set({ saving: null });
+      }
+
       updateStatusText(`[${idx + 1}/${queue.length}] Membuka formulir pengisian (menekan 'Tambah')...`);
 
       const tambahBtn = Array.from(document.querySelectorAll('a, button')).find(el => el.textContent.trim() === 'Tambah' || el.textContent.includes('Tambah'));
@@ -1225,8 +1306,8 @@ async function runAutomationStep() {
           window.location.href = new URL(href, window.location.origin).href;
         } else {
           tambahBtn.click();
-          // Since it's a modal popup on the same page, wait 600ms for it to open and run the next step
-          setTimeout(runAutomationStep, 600);
+          // The form opens as a modal on the same page
+          waitForFormInputs(15000).then(runAutomationStep, () => halt('❌ Formulir Tambah tidak terbuka.'));
         }
       } else {
         halt('❌ Gagal menemukan tombol "Tambah" di halaman logbook.');
@@ -1342,23 +1423,24 @@ async function runAutomationStep() {
             fileInput.dispatchEvent(new Event('change', { bubbles: true }));
             updateStatusText(`[${idx + 1}/${queue.length}] Formulir terisi. Mengunggah: ${filename}`);
           } else {
-            console.warn(`Berkas ${filename} tidak ditemukan di memori peramban IndexedDB.`);
-            updateStatusText(`[${idx + 1}/${queue.length}] Formulir terisi. Berkas bukti tidak ditemukan di memori!`);
+            throw new Error(`Berkas bukti ${filename} belum dipilih`);
           }
         }
 
         // Wait 1.5 seconds for visual confirmation and inputs to process
-        await new Promise(r => setTimeout(r, 1500));
+        await sleep(1500);
 
         // Click Simpan (Submit Form)
         const simpanBtn = Array.from(document.querySelectorAll('button, input[type="submit"]')).find(el => el.textContent.trim() === 'Simpan' || el.value === 'Simpan');
         if (simpanBtn) {
-          chrome.storage.local.set({ currentIndex: idx + 1 }, () => {
-            simpanBtn.click();
-            // Since it's inside a modal (which might submit via AJAX and close without page reload),
-            // wait 2.5 seconds to allow submission to finish, then trigger the next step!
-            setTimeout(runAutomationStep, 2500);
-          });
+          const { automatorActive } = await chrome.storage.local.get('automatorActive');
+          if (!automatorActive) return; // paused while filling
+          // Recorded before the click because the portal may reload the page immediately
+          const saving = { idx, logbook: res.logbook, countBefore: countPortalLogs() };
+          await chrome.storage.local.set({ saving });
+          updateStatusText(`[${idx + 1}/${queue.length}] Menyimpan, menunggu konfirmasi portal...`);
+          simpanBtn.click();
+          await waitForSave(saving, simpanBtn);
         } else {
           halt('❌ Gagal menemukan tombol "Simpan".');
         }

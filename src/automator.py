@@ -248,6 +248,11 @@ def _short_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {first_line}" if first_line else type(exc).__name__
 
 
+def same_numbers(a: str, b: str) -> bool:
+    """Compare dates or times ignoring separators and leading zeros."""
+    return [int(n) for n in re.findall(r"\d+", a)] == [int(n) for n in re.findall(r"\d+", b)]
+
+
 def split_dosen(value: str) -> list[str]:
     """Split the dosen field on ';' (names themselves contain commas)."""
     return [name.strip() for name in value.split(";") if name.strip()]
@@ -323,7 +328,7 @@ class LogbookConfig:
     semester: str = ""
     csv_path: str = "data.csv"
     headless: bool = False
-    slow_mo: int = 50
+    save_delay: int = 1000  # ms, between saves and before navigation clicks
     mode: str = "human"
     skip_existing: bool = True
     request_delay_min_ms: int = 300
@@ -384,6 +389,7 @@ class LogbookAutomator:
         self._stop_flag = threading.Event()
         self._logbook_url = ""
         self._existing_keys: set[str] = set()
+        self._current_pos = 0
         self.last_summary = RunSummary()
 
     def _record_outcome(
@@ -419,6 +425,13 @@ class LogbookAutomator:
         self.last_summary = RunSummary()
         self._existing_keys = set()
 
+        if not self.config.row_number.strip() or not self.config.semester.strip():
+            msg = "Row Number dan Semester wajib diisi."
+            self._log_cb(f"⚠ {msg}")
+            self.last_summary.aborted = True
+            self.last_summary.abort_reason = msg
+            return False
+
         if self._entries is None:
             try:
                 result = read_csv_rows(self.config.csv_path)
@@ -449,7 +462,7 @@ class LogbookAutomator:
             mode = "human"
 
         # Leaving the sync_playwright() block closes the browser on every exit path.
-        current_pos = 0
+        self._current_pos = 0
         try:
             with sync_playwright() as p:
                 browser = self._launch_browser(p)
@@ -468,7 +481,7 @@ class LogbookAutomator:
                 form_open = True
 
                 for pos, (orig_idx, row) in enumerate(indexed_rows):
-                    current_pos = pos
+                    self._current_pos = pos
                     if self._stop_flag.is_set():
                         self._log_cb("Stopped by user.")
                         self._mark_remaining_unprocessed(
@@ -521,28 +534,45 @@ class LogbookAutomator:
 
                     save_ok, save_err = self._save_entry(page)
                     form_open = False
-                    if not save_ok and (
-                        save_err == "SESSION_EXPIRED"
-                        or save_err.startswith("RETRYABLE:")
-                    ):
+                    for retry_attempt in range(1, 3):
+                        if save_ok or not (
+                            save_err == "SESSION_EXPIRED"
+                            or save_err.startswith("RETRYABLE:")
+                        ):
+                            break
+                        if save_err != "SESSION_EXPIRED":
+                            if self._retry_backoff(2 * retry_attempt):
+                                self._log_cb("Stopped by user.")
+                                self._mark_remaining_unprocessed(
+                                    indexed_rows[pos:],
+                                    "Dihentikan oleh pengguna",
+                                )
+                                return False
                         # Read-before-retry: confirm the row did not already save before retrying.
-                        if self._refresh_existing_keys(page) and entry_key and entry_key in self._existing_keys:
+                        if (
+                            self._refresh_existing_keys(page)
+                            and entry_key
+                            and entry_key in self._existing_keys
+                        ):
                             self._log_cb(
                                 f"✅ Baris {orig_idx + 1} ternyata sudah tersimpan di portal; lanjut tanpa duplikat."
                             )
                             save_ok, save_err = True, ""
-                        else:
-                            self._log_cb(
-                                f"🔄 Mencoba ulang baris {orig_idx + 1} setelah refresh/re-login..."
-                            )
-                            if self._open_form(page):
-                                form_open = True
-                                fill_ok, fill_err = self._fill_entry(page, row)
-                                if fill_ok:
-                                    save_ok, save_err = self._save_entry(page)
-                                    form_open = False
-                                else:
-                                    save_err = fill_err
+                            break
+                        self._log_cb(
+                            f"🔄 Mencoba ulang baris {orig_idx + 1} (percobaan {retry_attempt + 1}/3)..."
+                        )
+                        if not self._open_form(page):
+                            save_err = "RETRYABLE: Form tidak dapat dibuka ulang saat retry."
+                            continue
+                        form_open = True
+                        fill_ok, fill_err = self._fill_entry(page, row)
+                        if not fill_ok:
+                            save_err = fill_err
+                            break
+                        save_ok, save_err = self._save_entry(page)
+                        form_open = False
+
                     if not save_ok:
                         self._log_cb(
                             f"Periksa baris {orig_idx + 1} di portal sebelum menjalankan ulang."
@@ -557,6 +587,8 @@ class LogbookAutomator:
                     if entry_key:
                         self._existing_keys.add(entry_key)
                     self._record_outcome(orig_idx, row, "succeeded")
+                    if pos < total - 1:
+                        self._pause()
 
                     # After a successful save, the portal already reloaded Index with Tambah visible,
                     # so avoid a redundant full page.goto() before the next row.
@@ -584,12 +616,12 @@ class LogbookAutomator:
                     )
 
         except Exception as e:
-            msg = f"Unexpected error: {e}"
+            msg = f"Unexpected error: {_short_error(e)}"
             self._log_cb(f"❌ {msg}")
             if self.last_summary.started_entries:
                 recorded = {o.row_index for o in self.last_summary.outcomes}
                 remaining = [
-                    pair for pair in indexed_rows[current_pos:] if pair[0] not in recorded
+                    pair for pair in indexed_rows[self._current_pos:] if pair[0] not in recorded
                 ]
                 self._mark_remaining_unprocessed(remaining, msg)
             else:
@@ -607,6 +639,14 @@ class LogbookAutomator:
     # ------------------------------------------------------------------
     # Steps
     # ------------------------------------------------------------------
+
+    def _pause(self) -> None:
+        """Wait out the configured delay; a stop request ends it early."""
+        self._stop_flag.wait(self.config.save_delay / 1000)
+
+    def _retry_backoff(self, seconds: float) -> bool:
+        """Wait before retrying a transient failure; returns True if stop was requested."""
+        return self._stop_flag.wait(seconds)
 
     def _install_page_optimizations(self, page) -> None:
         """Abort third-party analytics requests that slow down portal page loads."""
@@ -652,27 +692,30 @@ class LogbookAutomator:
         """Reload the logbook Index page (re-logging in if needed) and refresh existing keys."""
         if not self._logbook_url or not callable(getattr(page, "goto", None)):
             return False
-        try:
-            page.goto(self._logbook_url, timeout=60000)
-            if self._is_session_expired(page):
-                self._log_cb("🔄 Sesi portal habis, login ulang...")
-                if not self._login(page):
-                    return False
+        for attempt in range(2):
+            try:
                 page.goto(self._logbook_url, timeout=60000)
-            self._existing_keys = self._read_existing_keys_from_page(page)
-            return True
-        except Exception:
-            return False
+                if self._is_session_expired(page):
+                    self._log_cb("🔄 Sesi portal habis, login ulang...")
+                    if not self._login(page):
+                        return False
+                    page.goto(self._logbook_url, timeout=60000)
+                self._existing_keys = self._read_existing_keys_from_page(page)
+                return True
+            except Exception as exc:
+                self._log_cb(f"⚠ Gagal memuat ulang tabel logbook ({_short_error(exc)}).")
+                if attempt == 0 and not self._retry_backoff(2):
+                    continue
+                return False
+        return False
 
     def _launch_browser(self, p):
         """Use the system Edge/Chrome, else Playwright's own Chromium."""
-        slow_mo = 0 if clean_string(self.config.mode) == "experimental" else self.config.slow_mo
         for channel in ("msedge", "chrome", None):
             try:
                 return p.chromium.launch(
                     channel=channel,
                     headless=self.config.headless,
-                    slow_mo=slow_mo,
                 )
             except Exception as e:
                 error = e
@@ -682,32 +725,63 @@ class LogbookAutomator:
         )
 
     def _login(self, page) -> bool:
-        self._log_cb("Logging in...")
-        try:
-            page.goto(self.PORTAL_LOGIN, timeout=30000)
-            page.get_by_placeholder("Username").fill(self.config.username)
-            page.get_by_placeholder("Password").fill(self.config.password)
-            page.get_by_role("button", name="Masuk").click()
-            page.wait_for_url(self.PORTAL_HOME, timeout=20000)
-            self._log_cb("✅ Login successful")
-            return True
-        except Exception:
-            error = page.get_by_text("Login gagal. Username atau password Anda salah.")
+        for attempt in range(2):
+            self._log_cb("Logging in..." if attempt == 0 else "🔄 Mencoba login ulang...")
             try:
-                error.wait_for(state="visible", timeout=2000)
-                self._log_cb("❌ Login failed: Username atau password Anda salah.")
+                page.goto(self.PORTAL_LOGIN, timeout=30000)
+                page.get_by_placeholder("Username").fill(self.config.username)
+                page.get_by_placeholder("Password").fill(self.config.password)
+                page.get_by_role("button", name="Masuk").click()
+                page.wait_for_url(self.PORTAL_HOME, timeout=20000)
+                self._log_cb("✅ Login successful")
+                return True
             except Exception:
-                self._log_cb("❌ Login failed: Could not reach portal.")
-            return False
+                error = page.get_by_text("Login gagal. Username atau password Anda salah.")
+                try:
+                    error.wait_for(state="visible", timeout=2000)
+                    self._log_cb("❌ Login failed: Username atau password Anda salah.")
+                    return False
+                except Exception:
+                    if attempt == 0 and not self._retry_backoff(2):
+                        continue
+                    self._log_cb("❌ Login failed: Could not reach portal.")
+                    return False
+        return False
+
+    def _activity_row(self, page):
+        """Rows whose No and Tahun Semester cells each equal the configured value."""
+
+        def whole_cell(value: str) -> re.Pattern[str]:
+            words = r"\s+".join(map(re.escape, value.split()))
+            return re.compile(rf"^\s*{words}\s*$", re.IGNORECASE)
+
+        return (
+            page.get_by_role("row")
+            .filter(has=page.locator("td:first-child", has_text=whole_cell(self.config.row_number)))
+            .filter(has=page.locator("td:nth-child(2)", has_text=whole_cell(self.config.semester)))
+        )
 
     def _navigate_to_logbook_index(self, page) -> bool:
         """Navigate from Aktivitas list to the target activity's logbook Index page."""
         self._log_cb("Navigating to logbook...")
         try:
+            if clean_string(self.config.mode) != "experimental":
+                self._pause()
             page.goto(self.PORTAL_AKTIVITAS, timeout=30000)
-            row_matcher = f"{self.config.row_number} {self.config.semester}"
-            page.get_by_role("row", name=row_matcher).get_by_role("link").nth(2).click()
-            page.wait_for_url("**/LogAktivitasKampusMerdeka/**", timeout=30000)
+            activity_url = page.url
+            row = self._activity_row(page)
+            try:
+                row.wait_for()  # strict: raises unless exactly one row matches
+            except PlaywrightError as e:
+                self._log_cb(
+                    f"❌ Harus ada tepat satu aktivitas dengan No '{self.config.row_number}' "
+                    f"dan Tahun Semester '{self.config.semester}': {e}"
+                )
+                return False
+            if clean_string(self.config.mode) != "experimental":
+                self._pause()
+            row.get_by_role("link").nth(2).click()
+            page.wait_for_url(lambda url: url != activity_url, timeout=30000)
             page.wait_for_load_state("domcontentloaded", timeout=30000)
             self._logbook_url = page.url
             if self.config.skip_existing:
@@ -718,7 +792,7 @@ class LogbookAutomator:
                     )
             return True
         except Exception as e:
-            self._log_cb(f"❌ Navigation failed: {e}")
+            self._log_cb(f"❌ Navigation failed: {_short_error(e)}")
             return False
 
     def _navigate_to_form(self, page) -> bool:
@@ -788,7 +862,6 @@ class LogbookAutomator:
     def _save_entry(self, page) -> tuple[bool, str]:
         """Submit once and wait for the portal response and form closure."""
         step = "init"
-        post_sent = False
         try:
             if self._is_session_expired(page):
                 self._log_cb("🔄 Sesi habis sebelum klik Simpan.")
@@ -801,11 +874,17 @@ class LogbookAutomator:
                 timeout=60000,
             ) as submission:
                 save.click()
-            post_sent = True
             step = "check_response"
             response = submission.value.response()
             if response is None:
-                msg = "Tidak ada respons penyimpanan dari portal."
+                msg = "RETRYABLE: Tidak ada respons penyimpanan dari portal."
+                self._log_cb(f"❌ {msg}")
+                return False, msg
+            if response.status == 429 or response.status >= 500:
+                msg = (
+                    f"RETRYABLE: Portal gagal memproses penyimpanan data "
+                    f"(HTTP {response.status})."
+                )
                 self._log_cb(f"❌ {msg}")
                 return False, msg
             if response.status >= 400:
@@ -830,8 +909,7 @@ class LogbookAutomator:
                 self._log_cb(f"🔄 Sesi habis pada tahap {step}: {_short_error(e)}")
                 return False, "SESSION_EXPIRED"
             detail = f"[{step}] {_short_error(e)} (url={page.url})"
-            prefix = "RETRYABLE: " if not post_sent else ""
-            msg = f"{prefix}Gagal menerima konfirmasi simpan dari portal: {detail}"
+            msg = f"RETRYABLE: Gagal menerima konfirmasi simpan dari portal: {detail}"
             self._log_cb(f"❌ {msg}")
             return False, msg
 
@@ -918,6 +996,18 @@ class LogbookAutomator:
             # File
             page.locator("#File").set_input_files(str(resolved_file))
 
+            # The date/time pickers may rewrite typed text; never save a wrong value.
+            for label, key in (
+                ("Tanggal", "tanggal"),
+                ("Waktu Mulai", "mulai"),
+                ("Waktu Selesai", "selesai"),
+            ):
+                actual = page.get_by_placeholder(label).input_value()
+                if not same_numbers(actual, row[key]):
+                    msg = f"{label} di form berisi '{actual}', seharusnya '{row[key]}'"
+                    self._log_cb(f"❌ {msg}")
+                    return False, msg
+
             return True, ""
 
         except Exception as e:
@@ -1001,6 +1091,44 @@ class LogbookAutomator:
                 matched.append(found)
         return matched, ""
 
+    def _safe_refresh_experimental_state(self, page) -> Optional[dict]:
+        """Refresh portal keys and form metadata without letting transient GET errors crash the run."""
+        try:
+            refreshed = self._fetch_experimental_state(page)
+        except Exception as exc:
+            self._log_cb(f"⚠ Gagal memeriksa status portal ({_short_error(exc)}).")
+            return None
+        if refreshed is not None:
+            return refreshed
+        self._log_cb("🔄 Sesi habis saat cek ulang, login ulang...")
+        if not self._login(page):
+            return None
+        try:
+            return self._fetch_experimental_state(page)
+        except Exception as exc:
+            self._log_cb(f"⚠ Gagal memuat metadata setelah login ulang ({_short_error(exc)}).")
+            return None
+
+    @staticmethod
+    def _retry_after_seconds(resp, attempt: int) -> float:
+        """Compute backoff seconds, honoring numeric Retry-After headers on 429/503."""
+        headers = getattr(resp, "headers", None)
+        if callable(headers):
+            try:
+                headers = headers()
+            except Exception:
+                headers = None
+        if isinstance(headers, dict):
+            raw = headers.get("retry-after") or headers.get("Retry-After")
+            if raw is not None:
+                try:
+                    return max(1.0, min(60.0, float(str(raw).strip())))
+                except ValueError:
+                    pass
+        if getattr(resp, "status", 0) in (429, 503):
+            return float(5 * attempt)
+        return float(2 * attempt)
+
     def _run_experimental(
         self, page, indexed_rows: list[tuple[int, dict[str, str]]]
     ) -> bool:
@@ -1022,7 +1150,7 @@ class LogbookAutomator:
             self.last_summary.abort_reason = "Login atau navigasi ke halaman logbook gagal."
             return False
 
-        state = self._fetch_experimental_state(page)
+        state = self._safe_refresh_experimental_state(page)
         if state is None:
             self.last_summary.aborted = True
             self.last_summary.abort_reason = "Gagal membaca metadata form logbook."
@@ -1036,6 +1164,7 @@ class LogbookAutomator:
         ctx = page.context
 
         for pos, (orig_idx, row) in enumerate(indexed_rows):
+            self._current_pos = pos
             if self._stop_flag.is_set():
                 self._log_cb("Stopped by user.")
                 self._mark_remaining_unprocessed(
@@ -1134,6 +1263,7 @@ class LogbookAutomator:
             saved = False
             last_err = ""
             for attempt in range(1, 4):
+                backoff_sec = float(2 * attempt)
                 try:
                     resp = ctx.request.post(
                         self.PORTAL_TAMBAH_POST,
@@ -1145,7 +1275,7 @@ class LogbookAutomator:
                         if not self._login(page):
                             last_err = "Login ulang gagal."
                             break
-                        refreshed = self._fetch_experimental_state(page)
+                        refreshed = self._safe_refresh_experimental_state(page)
                         if refreshed is None:
                             last_err = "Gagal memuat ulang metadata form."
                             break
@@ -1157,19 +1287,45 @@ class LogbookAutomator:
                         continue
 
                     body = resp.text()
-                    if resp.status < 400 and "MinIO API" not in body and "Gagal!" not in body:
+                    has_validation_err = (
+                        "field-validation-error" in body
+                        or "validation-summary-errors" in body
+                    )
+                    if (
+                        resp.status < 400
+                        and "MinIO API" not in body
+                        and "Gagal!" not in body
+                        and not has_validation_err
+                    ):
                         saved = True
                         if entry_key:
                             self._existing_keys.add(entry_key)
                         break
 
-                    last_err = f"HTTP {resp.status} dari portal (percobaan {attempt}/3)."
+                    if has_validation_err:
+                        last_err = "Portal menolak form (validasi gagal pada respons HTTP 200)."
+                        self._log_cb(f"❌ {last_err}")
+                        break
+
+                    if 400 <= resp.status < 500 and resp.status != 429:
+                        last_err = f"Portal menolak permintaan (HTTP {resp.status})."
+                        self._log_cb(f"❌ {last_err}")
+                        break
+
+                    backoff_sec = self._retry_after_seconds(resp, attempt)
+                    if resp.status == 429:
+                        last_err = (
+                            f"Rate limit dari portal (HTTP 429, percobaan {attempt}/3; "
+                            f"menunggu {backoff_sec:.0f}s)."
+                        )
+                    else:
+                        last_err = f"HTTP {resp.status} dari portal (percobaan {attempt}/3)."
                     self._log_cb(f"⚠ {last_err} Memeriksa status portal...")
                 except Exception as exc:
                     last_err = _short_error(exc)
                     self._log_cb(f"⚠ Percobaan {attempt}/3 gagal ({last_err}). Memeriksa portal...")
 
-                if self._stop_flag.wait(2 * attempt):
+                if self._retry_backoff(backoff_sec):
                     self._log_cb("Stopped by user.")
                     self._mark_remaining_unprocessed(
                         indexed_rows[pos:],
@@ -1177,12 +1333,7 @@ class LogbookAutomator:
                     )
                     return False
 
-                refreshed = self._fetch_experimental_state(page)
-                if refreshed is None:
-                    self._log_cb("🔄 Sesi habis saat cek ulang, login ulang...")
-                    if not self._login(page):
-                        break
-                    refreshed = self._fetch_experimental_state(page)
+                refreshed = self._safe_refresh_experimental_state(page)
                 if refreshed is not None:
                     self._existing_keys = refreshed["keys"]
                     meta = refreshed["meta"]
@@ -1239,7 +1390,7 @@ if __name__ == "__main__":
         semester="2026/2027 Semester Genap",
         csv_path="data.csv",
         headless=True,
-        slow_mo=123,
+        save_delay=123,
     )
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         cfg.save_to_file(f.name)
@@ -1247,6 +1398,14 @@ if __name__ == "__main__":
 
     assert loaded == LogbookConfig(**{**asdict(cfg), "password": ""})
     assert loaded.password == "", "password must never be persisted"
+
+    # Configs saved by older versions still carry slow_mo.
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump({"username": "alice", "slow_mo": 200}, f)
+    assert LogbookConfig.load_from_file(f.name) == LogbookConfig(username="alice")
+
+    assert same_numbers("01/09/2026", "1-9-2026") and same_numbers("09:00", "9:00")
+    assert not same_numbers("", "09:00") and not same_numbers("09:00", "17:00")
 
     assert split_dosen(" A, S.P., M.Si. ; B, Ph.D.;") == ["A, S.P., M.Si.", "B, Ph.D."]
     assert split_dosen(" ; ") == []
@@ -1333,10 +1492,14 @@ if __name__ == "__main__":
             self._save_results = list(save_results or [])
             self._stop_on = stop_on
             self._call_idx = 0
+            self.pauses = 0
             self.attempted_rows: list[str] = []
 
         def _launch_browser(self, p):
             return _FakeBrowser()
+
+        def _pause(self) -> None:
+            self.pauses += 1
 
         def _login(self, page) -> bool:
             return self._login_ok
@@ -1404,7 +1567,14 @@ if __name__ == "__main__":
                 writer.writeheader()
                 writer.writerows(sample_rows)
 
-            test_cfg = LogbookConfig(username="u", password="p", csv_path=str(csv_file))
+            test_cfg = LogbookConfig(
+                username="u",
+                password="p",
+                row_number="1",
+                semester="2026/2027 Semester Genap",
+                csv_path=str(csv_file),
+                save_delay=0,
+            )
 
             # 1) _fill_entry failure records fill_failed, continues, and returns False.
             seen_events: list[EntryOutcome] = []
@@ -1423,6 +1593,7 @@ if __name__ == "__main__":
             ]
             assert a1.last_summary.outcomes[1].error == "File tidak ditemukan"
             assert len(seen_events) == 4
+            assert a1.pauses == 2, "pause only after a save that has an entry after it"
 
             # 2) _save_entry failure records save_failed + unprocessed for remaining rows.
             a2 = _FakeAutomator(
@@ -1531,7 +1702,15 @@ if __name__ == "__main__":
                     return True
 
             a7 = _FakeSkipAutomator(
-                LogbookConfig(username="u", password="p", csv_path=str(csv_file), skip_existing=True),
+                LogbookConfig(
+                    username="u",
+                    password="p",
+                    row_number="1",
+                    semester="2026/2027 Semester Genap",
+                    csv_path=str(csv_file),
+                    skip_existing=True,
+                    save_delay=0,
+                ),
                 entries=[(0, sample_rows[0]), (1, sample_rows[1])],
                 fill_results=[(True, "")],
                 save_results=[(True, "")],
@@ -1539,7 +1718,226 @@ if __name__ == "__main__":
             assert a7.run() is True
             assert a7.attempted_rows == ["Task 2"]
             assert [o.status for o in a7.last_summary.outcomes] == ["succeeded", "succeeded"]
+
+            # 9) Human mode read-before-retry: post-submit timeout already saved on portal -> zero duplicate.
+            class _FakeReadBeforeRetryAutomator(_FakeAutomator):
+                def __init__(self, *args, saved_on_refresh=False, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self._saved_on_refresh = saved_on_refresh
+                    self.backoffs: list[float] = []
+
+                def _retry_backoff(self, seconds: float) -> bool:
+                    self.backoffs.append(seconds)
+                    return False
+
+                def _refresh_existing_keys(self, page) -> bool:
+                    if self._saved_on_refresh:
+                        self._existing_keys.add(portal_entry_key(sample_rows[0]))  # type: ignore[arg-type]
+                    return True
+
+            a8 = _FakeReadBeforeRetryAutomator(
+                test_cfg,
+                entries=[(0, sample_rows[0])],
+                fill_results=[(True, "")],
+                save_results=[(False, "RETRYABLE: [wait_modal_hidden] TimeoutError")],
+                saved_on_refresh=True,
+            )
+            assert a8.run() is True
+            assert a8.attempted_rows == ["Task 1"], "must not re-submit when portal already saved the row"
+            assert a8.backoffs == [2]
+
+            # 10) Human mode post-submit 500 not saved on portal -> retries up to 3 attempts and succeeds.
+            a9 = _FakeReadBeforeRetryAutomator(
+                test_cfg,
+                entries=[(0, sample_rows[0])],
+                fill_results=[(True, ""), (True, ""), (True, "")],
+                save_results=[
+                    (False, "RETRYABLE: HTTP 500"),
+                    (False, "RETRYABLE: [wait_load] TimeoutError"),
+                    (True, ""),
+                ],
+                saved_on_refresh=False,
+            )
+            assert a9.run() is True
+            assert len(a9.attempted_rows) == 3
+            assert a9.backoffs == [2, 4]
+
+            # 11) Experimental mode fault robustness: transient refresh error, 429 Retry-After,
+            # silent HTTP 200 validation failure, and cookie stripping in _short_error.
+            assert _short_error(
+                RuntimeError("Timeout 60000ms exceeded.\nCall log:\n  - cookie: .AspNetCore.Cookies=SECRET")
+            ) == "RuntimeError: Timeout 60000ms exceeded."
+
+            class _FakeResp:
+                def __init__(self, status=200, body="ok", url="https://studentportal.ipb.ac.id/Kegiatan/LogAktivitasKampusMerdeka/Index/1", headers=None):
+                    self.status = status
+                    self._body = body
+                    self.url = url
+                    self.headers = headers or {}
+
+                def text(self):
+                    return self._body
+
+            class _FakeRequestCtx:
+                def __init__(self, responses):
+                    self._responses = list(responses)
+                    self.calls = 0
+
+                def post(self, url, multipart=None, timeout=60000):
+                    self.calls += 1
+                    nxt = self._responses.pop(0)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    return nxt
+
+            class _FakeExpPage:
+                def __init__(self, responses):
+                    self.context = type("Ctx", (), {"request": _FakeRequestCtx(responses)})()
+
+            class _FakeExpBrowser:
+                def __init__(self, responses):
+                    self._page = _FakeExpPage(responses)
+
+                def new_page(self):
+                    return self._page
+
+            class _FakeExpAutomator(LogbookAutomator):
+                def __init__(self, *args, responses, refresh_results, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self._responses = responses
+                    self._refresh_results = list(refresh_results)
+                    self.backoffs: list[float] = []
+
+                def _launch_browser(self, p):
+                    return _FakeExpBrowser(self._responses)
+
+                def _login(self, page) -> bool:
+                    return True
+
+                def _navigate_to_logbook_index(self, page) -> bool:
+                    self._logbook_url = "https://studentportal.ipb.ac.id/Kegiatan/LogAktivitasKampusMerdeka/Index/1"
+                    return True
+
+                def _retry_backoff(self, seconds: float) -> bool:
+                    self.backoffs.append(seconds)
+                    return False
+
+                def _fetch_experimental_state(self, page):
+                    nxt = self._refresh_results.pop(0)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    return nxt
+
+            exp_file = Path(tmp2) / "bukti.jpg"
+            exp_file.write_bytes(b"\xff\xd8\xff\xd9")
+            exp_row = {**sample_rows[0], "file": str(exp_file)}
+            def _make_exp_meta() -> dict:
+                return {
+                    "keys": set(),
+                    "meta": {
+                        "aktivitasId": "99",
+                        "token": "tok",
+                        "dosenList": [{"index": 0, "id": "1", "label": "Dr. Tester"}],
+                    },
+                }
+
+            exp_cfg = LogbookConfig(
+                username="u",
+                password="p",
+                dosen="Dr. Tester",
+                row_number="1",
+                semester="2026/2027 Semester Genap",
+                csv_path=str(csv_file),
+                mode="experimental",
+                request_delay_min_ms=0,
+                request_delay_max_ms=0,
+            )
+
+            # 11a) 429 with Retry-After + transient refresh exception must recover instead of crashing.
+            a10 = _FakeExpAutomator(
+                exp_cfg,
+                entries=[(0, exp_row)],
+                responses=[
+                    _FakeResp(status=429, body="Too Many Requests", headers={"Retry-After": "7"}),
+                    _FakeResp(status=200, body="<table>saved</table>"),
+                ],
+                refresh_results=[
+                    _make_exp_meta(),
+                    RuntimeError("transient GET timeout\nCookie: SECRET"),
+                ],
+            )
+            assert a10.run() is True
+            assert a10.backoffs == [7.0]
+
+            # 11b) HTTP 200 containing field-validation-error must fail (never mark succeeded).
+            a11 = _FakeExpAutomator(
+                exp_cfg,
+                entries=[(0, exp_row)],
+                responses=[
+                    _FakeResp(status=200, body='<span class="field-validation-error">Required</span>'),
+                ],
+                refresh_results=[_make_exp_meta()],
+            )
+            assert a11.run() is False
+            assert a11.last_summary.outcomes[0].status == "save_failed"
+            assert "validasi" in a11.last_summary.outcomes[0].error.lower()
     finally:
         sync_playwright = orig_sync_playwright  # type: ignore[assignment]
+
+    # Blank Row Number or Semester must stop the run before any browser opens.
+    for no, sem in (("", ""), ("27", " "), ("", "2026/2027 Semester Genap")):
+        blank = LogbookAutomator(LogbookConfig(row_number=no, semester=sem), entries=[(0, {})])
+        assert not blank.run()
+        assert "wajib diisi" in blank.last_summary.abort_reason
+
+    # Match whole cells in the No and Tahun Semester columns only.
+    genap, ganjil = "2026/2027 Semester Genap", "2025/2026 Semester Ganjil"
+    selection_errors: list[str] = []
+    with sync_playwright() as p:
+        page = LogbookAutomator(LogbookConfig(headless=True))._launch_browser(p).new_page()
+        activity_rows = "".join(
+            f"""<tr>
+              <td class="text-center"> {no} </td><td>{sem}</td><td>Magang</td><td>Non-Kompetisi</td>
+              <td><a href="JavaScript:void(0)">Komunikasi</a></td>
+              <td>01 Sep - 30 Sep 2026</td><td>27</td><td>Aktif</td><td>A</td>
+              <td><div class="btn-group">
+                <a href="#" title="Detail"><i class="fa fa-eye"></i></a>
+                <a href="/Kegiatan/LogAktivitasKampusMerdeka/Index/{no}" title="Log"><i class="fa fa-list"></i></a>
+                <a href="#" title="Ubah"><i class="fa fa-edit"></i></a>
+                <a title="Finalisasi"></a><a title="Hapus"></a>
+              </div></td>
+            </tr>""" for no, sem in ((11, genap), (4, genap), (2, ganjil), (1, genap), (5, genap), (5, genap))
+        )
+        page.set_content(f"""<table class="table table-striped">
+              <thead><tr><th>No</th><th>Tahun Semester</th><th>Nama Kegiatan</th>
+                <th>Kelompok Kegiatan</th><th>Soft Skill</th><th>Waktu Kegiatan</th>
+                <th>Jam Kegiatan</th><th>Status</th><th>Nilai Kegiatan</th><th>Aksi</th>
+              </tr></thead><tbody>{activity_rows}</tbody>
+            </table>
+            <h4>Aktivitas yang Ditolak dan Dihapus</h4>
+            <table class="table table-striped">
+              <thead><tr><th>No</th><th>Tahun Semester</th><th>Nama Kegiatan</th>
+                <th>Kelompok Kegiatan</th><th>Waktu Kegiatan</th><th>Jam Kegiatan</th>
+                <th>Dokumen</th><th>Catatan</th></tr></thead><tbody></tbody>
+            </table>""")
+        for no, sem, expected in (
+            ("1", genap, 1),
+            ("1", genap.lower(), 1),
+            ("11", genap, 1),
+            ("27", genap, 0),
+            ("1", ganjil, 0),
+            ("1", "2026/2027", 0),
+            ("5", genap, 2),
+            ("4", genap, 1),
+            ("4", "4", 0),
+            ("4", "27", 0),
+            ("4", "Magang", 0),
+        ):
+            matcher = LogbookAutomator(LogbookConfig(row_number=no, semester=sem))
+            count = matcher._activity_row(page).count()
+            if count != expected:
+                selection_errors.append(f"{no} / {sem}: expected {expected} matches, got {count}")
+
+    assert not selection_errors, "\n" + "\n".join(selection_errors)
 
     print("self-check OK: config round-trip, CSV parsing & outcome tracking verified")
