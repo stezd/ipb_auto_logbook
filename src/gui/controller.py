@@ -475,7 +475,8 @@ class AppController(QObject):
     slowMo = _config_prop(int, "slow_mo", configChanged)
     mode = _config_prop(str, "mode", configChanged)
     skipExisting = _config_prop(bool, "skip_existing", configChanged)
-    requestDelayMs = _config_prop(int, "request_delay_ms", configChanged)
+    requestDelayMinMs = _config_prop(int, "request_delay_min_ms", configChanged)
+    requestDelayMaxMs = _config_prop(int, "request_delay_max_ms", configChanged)
 
     def __init__(self) -> None:
         super().__init__()

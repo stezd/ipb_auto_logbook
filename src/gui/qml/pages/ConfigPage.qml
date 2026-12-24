@@ -11,7 +11,6 @@ Item {
     readonly property var slowMoValues: [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
     readonly property var modeValues: ["human", "experimental"]
     readonly property var modeLabels: ["Human (UI - Stable)", "Experimental (Direct HTTP - Fast)"]
-    readonly property var delayValues: [0, 250, 500, 1000, 1500, 2000]
 
     ScrollView {
         id: scroll
@@ -236,14 +235,83 @@ Item {
                     spacing: Theme.spaceLg
                     FieldLabel {
                         text: "Request Delay (ms)"
-                        info: "Jeda antar request POST di Experimental Mode untuk menghindari rate limit portal."
+                        info: "Rentang jeda acak antar request POST di Experimental Mode.\n"
+                              + "Nilai diambil dari distribusi normal (Gaussian) dengan μ = (Min + Max) / 2 "
+                              + "dan σ = (Max - Min) / 4, lalu dibatasi di [Min, Max].\n"
+                              + "Isi Min dan Max sama jika ingin jeda tetap."
                     }
-                    AppComboBox {
+                    RowLayout {
                         Layout.fillWidth: true
-                        indicatorLeft: true
-                        model: page.delayValues
-                        currentIndex: Math.max(0, page.delayValues.indexOf(Controller.requestDelayMs))
-                        onActivated: Controller.requestDelayMs = page.delayValues[currentIndex]
+                        spacing: Theme.spaceSm
+
+                        AppSpinBox {
+                            Layout.fillWidth: true
+                            from: 0
+                            to: 10000
+                            stepSize: 50
+                            editable: true
+                            value: Controller.requestDelayMinMs
+                            onValueModified: {
+                                Controller.requestDelayMinMs = value
+                                if (value > Controller.requestDelayMaxMs) {
+                                    Controller.requestDelayMaxMs = value
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "-"
+                            color: Theme.muted
+                            font.pixelSize: Theme.fontSize
+                        }
+
+                        AppSpinBox {
+                            Layout.fillWidth: true
+                            from: 0
+                            to: 10000
+                            stepSize: 50
+                            editable: true
+                            value: Controller.requestDelayMaxMs
+                            onValueModified: {
+                                Controller.requestDelayMaxMs = value
+                                if (value < Controller.requestDelayMinMs) {
+                                    Controller.requestDelayMinMs = value
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "ms"
+                            color: Theme.muted
+                            font.pixelSize: Theme.fontSizeSmall
+                        }
+                    }
+                }
+
+                RowLayout {
+                    visible: Controller.mode === "experimental"
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceLg
+
+                    Item {
+                        Layout.preferredWidth: Theme.labelWidth
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        color: Theme.muted
+                        font.pixelSize: Theme.fontSizeSmall
+                        wrapMode: Text.Wrap
+                        text: {
+                            var lo = Math.min(Controller.requestDelayMinMs, Controller.requestDelayMaxMs)
+                            var hi = Math.max(Controller.requestDelayMinMs, Controller.requestDelayMaxMs)
+                            if (lo === hi) {
+                                return lo === 0 ? "Tanpa jeda antar request." : "Jeda tetap: " + lo + " ms."
+                            }
+                            var mean = Math.round((lo + hi) / 2)
+                            var sigma = Math.round((hi - lo) / 4)
+                            return "Distribusi normal: μ = " + mean + " ms, σ = " + sigma + " ms (rentang " + lo + "-" + hi + " ms)."
+                        }
                     }
                 }
             }

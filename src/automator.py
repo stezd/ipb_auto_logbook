@@ -5,6 +5,7 @@ import io
 import json
 import mimetypes
 import os
+import random
 import re
 import sys
 import threading
@@ -291,6 +292,26 @@ def validate_entry_time(mulai: str, selesai: str) -> Optional[str]:
     return None
 
 
+def sample_request_delay_ms(
+    min_ms: int,
+    max_ms: int,
+    rng: Optional[random.Random] = None,
+) -> int:
+    """Sample an integer delay in [min_ms, max_ms] from a truncated Gaussian distribution."""
+    lo = max(0, int(min_ms))
+    hi = max(0, int(max_ms))
+    if lo > hi:
+        lo, hi = hi, lo
+    if hi == 0:
+        return 0
+    if lo == hi:
+        return lo
+    mean = (lo + hi) / 2.0
+    sigma = (hi - lo) / 4.0
+    sample = (rng or random).gauss(mean, sigma)
+    return int(round(max(lo, min(hi, sample))))
+
+
 @dataclass
 class LogbookConfig:
     """Configuration for a logbook automation run."""
@@ -305,7 +326,8 @@ class LogbookConfig:
     slow_mo: int = 50
     mode: str = "human"
     skip_existing: bool = True
-    request_delay_ms: int = 500
+    request_delay_min_ms: int = 300
+    request_delay_max_ms: int = 800
 
     def save_to_file(self, path: str) -> None:
         """Save config to a JSON file (excluding password)."""
@@ -321,6 +343,14 @@ class LogbookConfig:
             data = json.load(f)
         valid_fields = {f.name for f in fields(cls)} - {"password"}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
+        if (
+            "request_delay_ms" in data
+            and "request_delay_min_ms" not in filtered
+            and "request_delay_max_ms" not in filtered
+        ):
+            legacy_delay = max(0, int(data["request_delay_ms"]))
+            filtered["request_delay_min_ms"] = legacy_delay
+            filtered["request_delay_max_ms"] = legacy_delay
         return cls(password="", **filtered)
 
 
@@ -974,10 +1004,17 @@ class LogbookAutomator:
     def _run_experimental(
         self, page, indexed_rows: list[tuple[int, dict[str, str]]]
     ) -> bool:
-        """Fast direct HTTP POST mode with read-before-retry and gentle rate pacing."""
-        delay_ms = max(0, int(self.config.request_delay_ms))
+        """Fast direct HTTP POST mode with read-before-retry and Gaussian rate pacing."""
+        min_delay_ms = max(0, int(self.config.request_delay_min_ms))
+        max_delay_ms = max(0, int(self.config.request_delay_max_ms))
+        if min_delay_ms > max_delay_ms:
+            min_delay_ms, max_delay_ms = max_delay_ms, min_delay_ms
+        if min_delay_ms == max_delay_ms:
+            delay_desc = f"jeda {min_delay_ms} ms"
+        else:
+            delay_desc = f"jeda acak {min_delay_ms}-{max_delay_ms} ms (normal)"
         self._log_cb(
-            f"⚡ Experimental mode aktif (direct HTTP POST, jeda {delay_ms} ms). "
+            f"⚡ Experimental mode aktif (direct HTTP POST, {delay_desc}). "
             "Mode ini jauh lebih cepat, tetapi berisiko terkena rate limit atau perubahan form portal."
         )
         if not (self._login(page) and self._navigate_to_logbook_index(page)):
@@ -1168,8 +1205,9 @@ class LogbookAutomator:
                 return False
 
             self._record_outcome(orig_idx, row, "succeeded")
-            if pos < total - 1 and delay_ms > 0:
-                if self._stop_flag.wait(delay_ms / 1000.0):
+            if pos < total - 1 and max_delay_ms > 0:
+                wait_ms = sample_request_delay_ms(min_delay_ms, max_delay_ms)
+                if wait_ms > 0 and self._stop_flag.wait(wait_ms / 1000.0):
                     self._log_cb("Stopped by user.")
                     self._mark_remaining_unprocessed(
                         indexed_rows[pos + 1 :],
@@ -1458,13 +1496,33 @@ if __name__ == "__main__":
 
             legacy_cfg = Path(tmp2) / "legacy.json"
             legacy_cfg.write_text(
-                json.dumps({"username": "bob", "row_number": "2", "unknown_future_key": 123}),
+                json.dumps(
+                    {
+                        "username": "bob",
+                        "row_number": "2",
+                        "request_delay_ms": 400,
+                        "unknown_future_key": 123,
+                    }
+                ),
                 encoding="utf-8",
             )
             loaded_legacy = LogbookConfig.load_from_file(str(legacy_cfg))
             assert loaded_legacy.username == "bob"
             assert loaded_legacy.mode == "human"
             assert loaded_legacy.skip_existing is True
+            assert loaded_legacy.request_delay_min_ms == 400
+            assert loaded_legacy.request_delay_max_ms == 400
+
+            # Gaussian delay sampling checks
+            assert sample_request_delay_ms(0, 0) == 0
+            assert sample_request_delay_ms(500, 500) == 500
+            rng = random.Random(42)
+            samples = [sample_request_delay_ms(800, 300, rng=rng) for _ in range(1000)]
+            assert all(300 <= s <= 800 for s in samples)
+            mean_sample = sum(samples) / len(samples)
+            assert 520 <= mean_sample <= 580, f"unexpected mean: {mean_sample}"
+            center_count = sum(1 for s in samples if 425 <= s <= 675)
+            assert center_count > 600, f"expected bell-curve concentration, got {center_count}"
 
             # 8) skip_existing skips entries already present in _existing_keys.
             class _FakeSkipAutomator(_FakeAutomator):
