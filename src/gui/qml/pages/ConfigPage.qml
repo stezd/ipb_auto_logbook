@@ -8,7 +8,10 @@ import "../components"
 Item {
     id: page
 
-    readonly property var slowMoValues: [50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
+    readonly property var slowMoValues: [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
+    readonly property var modeValues: ["human", "experimental"]
+    readonly property var modeLabels: ["Human (UI - Stable)", "Experimental (Direct HTTP - Fast)"]
+    readonly property var delayValues: [0, 250, 500, 1000, 1500, 2000]
 
     ScrollView {
         id: scroll
@@ -161,6 +164,52 @@ Item {
                 title: "Options"
                 Layout.fillWidth: true
 
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceLg
+                    FieldLabel {
+                        text: "Mode"
+                        info: "Human: mengisi form lewat browser (stabil, default).\n"
+                              + "Experimental: mengirim HTTP POST langsung (jauh lebih cepat, "
+                              + "tetapi berisiko kena rate limit atau gagal bila form portal berubah)."
+                    }
+                    AppComboBox {
+                        Layout.fillWidth: true
+                        indicatorLeft: true
+                        model: page.modeLabels
+                        currentIndex: Math.max(0, page.modeValues.indexOf(Controller.mode))
+                        onActivated: Controller.mode = page.modeValues[currentIndex]
+                    }
+                }
+
+                Rectangle {
+                    visible: Controller.mode === "experimental"
+                    Layout.fillWidth: true
+                    implicitHeight: expWarnText.implicitHeight + Theme.spaceSm * 2
+                    radius: Theme.radiusSm
+                    color: Theme.warningBg
+                    border.width: 1
+                    border.color: Theme.warningBorder
+
+                    Text {
+                        id: expWarnText
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.margins: Theme.spaceSm
+                        text: "⚠ Experimental Mode mengirim HTTP POST langsung ke portal. Lebih cepat untuk ratusan baris, namun berisiko terkena rate limit bila jeda terlalu kecil atau gagal jika struktur form portal berubah."
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontSizeSmall
+                        wrapMode: Text.Wrap
+                    }
+                }
+
+                AppCheckBox {
+                    text: "Skip baris yang sudah ada di portal (auto-resume)"
+                    checked: Controller.skipExisting
+                    onToggled: Controller.skipExisting = checked
+                }
+
                 AppCheckBox {
                     text: "Headless (no browser window)"
                     checked: Controller.headless
@@ -168,6 +217,7 @@ Item {
                 }
 
                 RowLayout {
+                    visible: Controller.mode !== "experimental"
                     Layout.fillWidth: true
                     spacing: Theme.spaceLg
                     FieldLabel { text: "Slow Mo (ms)" }
@@ -177,6 +227,23 @@ Item {
                         model: page.slowMoValues
                         currentIndex: Math.max(0, page.slowMoValues.indexOf(Controller.slowMo))
                         onActivated: Controller.slowMo = page.slowMoValues[currentIndex]
+                    }
+                }
+
+                RowLayout {
+                    visible: Controller.mode === "experimental"
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceLg
+                    FieldLabel {
+                        text: "Request Delay (ms)"
+                        info: "Jeda antar request POST di Experimental Mode untuk menghindari rate limit portal."
+                    }
+                    AppComboBox {
+                        Layout.fillWidth: true
+                        indicatorLeft: true
+                        model: page.delayValues
+                        currentIndex: Math.max(0, page.delayValues.indexOf(Controller.requestDelayMs))
+                        onActivated: Controller.requestDelayMs = page.delayValues[currentIndex]
                     }
                 }
             }
